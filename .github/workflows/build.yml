@@ -1,0 +1,459 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          mkdir -p fw
+          cd fw
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FotoWidget"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.foto.widget'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.foto.widget"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name">
+
+                  <activity
+                      android:name=".ConfigActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".PhotoWidget"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="110dp"
+              android:minHeight="110dp"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget"
+              android:configure="com.foto.widget.ConfigActivity"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:widgetFeatures="reconfigurable" />
+          EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:clipToOutline="true">
+
+              <TextView
+                  android:id="@+id/hint"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:gravity="center"
+                  android:padding="12dp"
+                  android:text="@string/hint"
+                  android:textColor="#FFFFFFFF"
+                  android:textSize="14sp" />
+
+              <ImageView
+                  android:id="@+id/img"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:scaleType="centerCrop" />
+          </FrameLayout>
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FF2A2A2A" />
+              <corners android:radius="24dp" />
+          </shape>
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Фото-виджет</string>
+              <string name="hint">Тапни, чтобы выбрать фото</string>
+          </resources>
+          EOF
+          mkdir -p app/src/main/java/com/foto/widget
+          cat > app/src/main/java/com/foto/widget/PhotoWidget.java <<'EOF'
+          package com.foto.widget;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.view.View;
+          import android.widget.RemoteViews;
+
+          import java.io.File;
+          import java.util.Arrays;
+
+          public class PhotoWidget extends AppWidgetProvider {
+
+              static final String ACTION_NEXT = "com.foto.widget.NEXT";
+              static final String PREFS = "w";
+
+              @Override
+              public void onUpdate(Context c, AppWidgetManager m, int[] ids) {
+                  // системный таймер (раз в ~30 минут): меняем фото на следующее
+                  for (int id : ids) render(c, m, id, true);
+              }
+
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  super.onReceive(c, i);
+                  if (ACTION_NEXT.equals(i.getAction())) {
+                      int id = i.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,
+                              AppWidgetManager.INVALID_APPWIDGET_ID);
+                      if (id != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                          render(c, AppWidgetManager.getInstance(c), id, true);
+                      }
+                  }
+              }
+
+              @Override
+              public void onDeleted(Context c, int[] ids) {
+                  SharedPreferences.Editor e = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
+                  for (int id : ids) {
+                      File[] files = dir(c, id).listFiles();
+                      if (files != null) for (File f : files) f.delete();
+                      dir(c, id).delete();
+                      e.remove("i" + id);
+                  }
+                  e.apply();
+              }
+
+              static File dir(Context c, int id) {
+                  return new File(c.getFilesDir(), "w" + id);
+              }
+
+              static void render(Context c, AppWidgetManager m, int id, boolean advance) {
+                  SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  File[] files = dir(c, id).listFiles();
+                  RemoteViews rv = new RemoteViews(c.getPackageName(), R.layout.widget);
+
+                  Bitmap bmp = null;
+                  if (files != null && files.length > 0) {
+                      Arrays.sort(files);
+                      int idx = p.getInt("i" + id, 0);
+                      if (advance) idx = idx + 1;
+                      idx = ((idx % files.length) + files.length) % files.length;
+                      p.edit().putInt("i" + id, idx).apply();
+                      bmp = BitmapFactory.decodeFile(files[idx].getAbsolutePath());
+                  }
+
+                  PendingIntent click;
+                  if (bmp != null) {
+                      rv.setImageViewBitmap(R.id.img, bmp);
+                      rv.setViewVisibility(R.id.img, View.VISIBLE);
+                      rv.setViewVisibility(R.id.hint, View.GONE);
+                      Intent next = new Intent(c, PhotoWidget.class);
+                      next.setAction(ACTION_NEXT);
+                      next.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
+                      click = PendingIntent.getBroadcast(c, id, next,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  } else {
+                      rv.setViewVisibility(R.id.img, View.GONE);
+                      rv.setViewVisibility(R.id.hint, View.VISIBLE);
+                      Intent cfg = new Intent(c, ConfigActivity.class);
+                      cfg.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
+                      cfg.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      click = PendingIntent.getActivity(c, id, cfg,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  }
+                  rv.setOnClickPendingIntent(R.id.root, click);
+                  m.updateAppWidget(id, rv);
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/foto/widget
+          cat > app/src/main/java/com/foto/widget/ConfigActivity.java <<'EOF'
+          package com.foto.widget;
+
+          import android.app.Activity;
+          import android.appwidget.AppWidgetManager;
+          import android.content.ClipData;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Matrix;
+          import android.media.ExifInterface;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class ConfigActivity extends Activity {
+
+              static final int REQ_PICK = 1;
+              static final int MAX_PHOTOS = 30;
+              static final int MAX_SIDE = 1280;
+
+              int widgetId = AppWidgetManager.INVALID_APPWIDGET_ID;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setResult(RESULT_CANCELED);
+                  widgetId = getIntent().getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,
+                          AppWidgetManager.INVALID_APPWIDGET_ID);
+
+                  if (widgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+                      // открыли как обычное приложение: просто объясняем, что делать
+                      showText("Фото-виджет\n\nДобавь виджет «Фото-виджет» на рабочий стол "
+                              + "(долгий тап по рабочему столу → Виджеты) и выбери свои фото из галереи.\n\n"
+                              + "Тап по виджету — следующее фото.");
+                      return;
+                  }
+                  if (b == null) pick();
+              }
+
+              void showText(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(18);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(48, 48, 48, 48);
+                  setContentView(t);
+              }
+
+              void pick() {
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                  i.setType("image/*");
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(Intent.createChooser(i, "Выбери фото для виджета"), REQ_PICK);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req != REQ_PICK || res != RESULT_OK || data == null) {
+                      finish();
+                      return;
+                  }
+                  final List<Uri> uris = new ArrayList<>();
+                  ClipData clip = data.getClipData();
+                  if (clip != null) {
+                      for (int k = 0; k < clip.getItemCount() && uris.size() < MAX_PHOTOS; k++) {
+                          uris.add(clip.getItemAt(k).getUri());
+                      }
+                  } else if (data.getData() != null) {
+                      uris.add(data.getData());
+                  }
+                  if (uris.isEmpty()) {
+                      finish();
+                      return;
+                  }
+
+                  showText("Сохраняю фото…");
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          final int saved = saveAll(uris);
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  if (saved == 0) {
+                                      Toast.makeText(ConfigActivity.this,
+                                              "Не получилось загрузить фото", Toast.LENGTH_LONG).show();
+                                      finish();
+                                      return;
+                                  }
+                                  getSharedPreferences(PhotoWidget.PREFS, MODE_PRIVATE)
+                                          .edit().putInt("i" + widgetId, 0).apply();
+                                  PhotoWidget.render(ConfigActivity.this,
+                                          AppWidgetManager.getInstance(ConfigActivity.this),
+                                          widgetId, false);
+                                  Intent result = new Intent();
+                                  result.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId);
+                                  setResult(RESULT_OK, result);
+                                  finish();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              int saveAll(List<Uri> uris) {
+                  File d = PhotoWidget.dir(this, widgetId);
+                  File[] old = d.listFiles();
+                  if (old != null) for (File f : old) f.delete();
+                  d.mkdirs();
+
+                  int n = 0;
+                  for (Uri u : uris) {
+                      Bitmap bmp = load(u);
+                      if (bmp == null) continue;
+                      try (FileOutputStream out = new FileOutputStream(
+                              new File(d, String.format("%04d.jpg", n)))) {
+                          bmp.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                          n++;
+                      } catch (Exception ignored) {
+                      }
+                      bmp.recycle();
+                  }
+                  return n;
+              }
+
+              Bitmap load(Uri u) {
+                  try {
+                      // размеры
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      o.inJustDecodeBounds = true;
+                      try (InputStream in = getContentResolver().openInputStream(u)) {
+                          BitmapFactory.decodeStream(in, null, o);
+                      }
+                      int sample = 1;
+                      while (Math.max(o.outWidth, o.outHeight) / (sample * 2) >= MAX_SIDE) sample *= 2;
+
+                      BitmapFactory.Options o2 = new BitmapFactory.Options();
+                      o2.inSampleSize = sample;
+                      Bitmap b;
+                      try (InputStream in = getContentResolver().openInputStream(u)) {
+                          b = BitmapFactory.decodeStream(in, null, o2);
+                      }
+                      if (b == null) return null;
+
+                      // поворот по EXIF (чтобы фото не лежали на боку)
+                      int deg = 0;
+                      try (InputStream in = getContentResolver().openInputStream(u)) {
+                          ExifInterface e = new ExifInterface(in);
+                          int ori = e.getAttributeInt(ExifInterface.TAG_ORIENTATION,
+                                  ExifInterface.ORIENTATION_NORMAL);
+                          if (ori == ExifInterface.ORIENTATION_ROTATE_90) deg = 90;
+                          else if (ori == ExifInterface.ORIENTATION_ROTATE_180) deg = 180;
+                          else if (ori == ExifInterface.ORIENTATION_ROTATE_270) deg = 270;
+                      } catch (Exception ignored) {
+                      }
+
+                      // уменьшаем до MAX_SIDE по длинной стороне
+                      int big = Math.max(b.getWidth(), b.getHeight());
+                      if (big > MAX_SIDE) {
+                          float k = (float) MAX_SIDE / big;
+                          Bitmap s = Bitmap.createScaledBitmap(b,
+                                  Math.round(b.getWidth() * k), Math.round(b.getHeight() * k), true);
+                          if (s != b) b.recycle();
+                          b = s;
+                      }
+                      if (deg != 0) {
+                          Matrix m = new Matrix();
+                          m.postRotate(deg);
+                          Bitmap r = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+                          if (r != b) b.recycle();
+                          b = r;
+                      }
+                      return b;
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        working-directory: fw
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FotoWidget-apk
+          path: fw/app/build/outputs/apk/debug/app-debug.apk
